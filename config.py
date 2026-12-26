@@ -28,7 +28,6 @@ SOURCE_EXTRA = "חומר משלים"
 # --- החלטה: Vector DB מקומי ---
 CHROMA_DIR = "./chroma_db"
 COLLECTION_NAME = "devops_knowledge"
-BM25_DIR = "./bm25_index"                    # אינדקס מילות המפתח (חצי מהחיפוש ההיברידי)
 
 # --- החלטה: חלוקה ---
 CHUNK_SIZE = 500                             # טוקנים
