@@ -95,11 +95,11 @@ if question:
 
         sources = [
             {
-                "file": n.node.metadata.get("file_name", "?"),
-                "header": n.node.metadata.get("header_path", "/"),
-                "source_type": n.node.metadata.get("source_type", config.SOURCE_COURSE),
-                "score": n.score or 0.0,
-                "text": n.node.get_content(),
+                "file": n["meta"]["file_name"],
+                "header": n["meta"]["header_path"],
+                "source_type": n["meta"]["source_type"],
+                "score": n["score"],
+                "text": n["text"],
             }
             for n in nodes
         ]

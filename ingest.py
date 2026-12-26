@@ -2,93 +2,127 @@
 חלק א': הכנת הידע (Indexing) - רץ פעם אחת, ובכל פעם שהמסמכים מתעדכנים.
 
 מסמכים → חלוקה לפי כותרות → פיצול סעיפים ארוכים → Embedding → Chroma
-                                                    ↘ אינדקס BM25
+(אינדקס BM25 נבנה ב-rag.py בזמן הטעינה)
 """
-import os
-import shutil
+import re
 import time
+from pathlib import Path
 
 import chromadb
-from llama_index.core import SimpleDirectoryReader, StorageContext, VectorStoreIndex
-from llama_index.core.node_parser import MarkdownNodeParser, SentenceSplitter
-from llama_index.embeddings.cohere import CohereEmbedding
-from llama_index.retrievers.bm25 import BM25Retriever
-from llama_index.vector_stores.chroma import ChromaVectorStore
+import cohere
 
 import config
+from rag import with_metadata
+
+CHARS_PER_TOKEN = 2.5   # הערכה גסה לטקסט מעורב עברית-אנגלית
+
+
+def split_by_headers(text):
+    """מחזיר (נתיב כותרות, טקסט) לכל סעיף. שורות # בתוך בלוק קוד אינן כותרות."""
+    sections, path, lines, in_code = [], [], [], False
+
+    def flush():
+        body = "\n".join(lines).strip()
+        if body:
+            header = "/" + "".join(f"{title}/" for _, title in path)
+            sections.append((header, body))
+        lines.clear()
+
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_code = not in_code
+        match = None if in_code else re.match(r"(#{1,6})\s+(.+)", line)
+        if match:
+            flush()
+            level = len(match.group(1))
+            path[:] = [p for p in path if p[0] < level] + [(level, match.group(2).strip())]
+        lines.append(line)
+    flush()
+    return sections
+
+
+def split_long(text):
+    """מפצל סעיף ארוך לפי משפטים ושורות, עם חפיפה. סעיף קצר נשאר שלם."""
+    size = int(config.CHUNK_SIZE * CHARS_PER_TOKEN)
+    overlap = int(config.CHUNK_OVERLAP * CHARS_PER_TOKEN)
+    if len(text) <= size:
+        return [text]
+    pieces = []
+    for p in re.split(r"(?<=[.!?\n])", text):
+        pieces += [p[i:i + size] for i in range(0, len(p), size)]   # משפט ענק נחתך
+    chunks, current = [], []
+    for piece in pieces:
+        if current and sum(map(len, current)) + len(piece) > size:
+            chunks.append("".join(current).strip())
+            tail = []
+            for old in reversed(current):
+                if sum(map(len, tail)) + len(old) > overlap:
+                    break
+                tail.insert(0, old)
+            current = tail if sum(map(len, tail)) + len(piece) <= size else []
+        current.append(piece)
+    chunks.append("".join(current).strip())
+    return [c for c in chunks if c]
 
 
 def load_folder(folder: str, source_label: str):
-    """טוען את קבצי ה-MD מתיקייה ומסמן כל מסמך בסוג המקור שלו."""
-    if not os.path.isdir(folder) or not any(
-        f.endswith(".md") for _, _, files in os.walk(folder) for f in files
-    ):
+    """קורא את קבצי ה-MD מתיקייה ומחזיר קטעים עם מטא-דאטה."""
+    files = sorted(Path(folder).rglob("*.md"))
+    if not files:
         print(f"התיקייה {folder} ריקה או לא קיימת - מדלג")
         return []
-    docs = SimpleDirectoryReader(folder, required_exts=[".md"], recursive=True).load_data()
-    for d in docs:
-        d.metadata["source_type"] = source_label
-        # התווית נשלחת ל-LLM (כדי שידע לציין את המקור), אבל לא נכנסת לווקטור
-        d.excluded_embed_metadata_keys.append("source_type")
-    print(f"נטענו {len(docs)} מסמכים מ-{folder} ({source_label})")
-    return docs
+    chunks = []
+    for file in files:
+        for header, body in split_by_headers(file.read_text(encoding="utf-8-sig")):
+            meta = {"file_name": file.name, "header_path": header, "source_type": source_label}
+            chunks += [{"text": part, "meta": meta} for part in split_long(body)]
+    print(f"נטענו {len(files)} קבצים מ-{folder} ({source_label})")
+    return chunks
 
 
 def main():
-    # 1. טעינת מסמכים משתי תיקיות, כל אחת עם תווית מקור במטא-דאטה
-    documents = load_folder(config.DOCS_DIR, config.SOURCE_COURSE) + load_folder(
+    chunks = load_folder(config.DOCS_DIR, config.SOURCE_COURSE) + load_folder(
         config.EXTRA_DOCS_DIR, config.SOURCE_EXTRA
     )
-    if not documents:
+    if not chunks:
         print("לא נמצאו קבצי MD. בדקי את התיקיות docs ו-docs_extra.")
         return
+    print(f"נוצרו {len(chunks)} קטעים (Chunks)")
 
-    # 2א. חלוקה מבוססת מבנה: כל כותרת (#, ##, ###) מתחילה קטע חדש.
-    #     נתיב הכותרות נשמר כמטא-דאטה (header_path), למשל "/Docker/Volumes/"
-    section_nodes = MarkdownNodeParser().get_nodes_from_documents(documents)
+    co = cohere.ClientV2(api_key=config.COHERE_API_KEY)
 
-    # 2ב. פיצול סעיף ארוך מ-500 טוקנים לפי משפטים, עם חפיפה של 15%.
-    #     סעיף קצר נשאר שלם - ולכן אין חפיפה בין סעיפים שונים, רק בתוך סעיף שפוצל.
-    #     המטא-דאטה (כולל הכותרת) עובר לכל תת-קטע.
-    splitter = SentenceSplitter(chunk_size=config.CHUNK_SIZE, chunk_overlap=config.CHUNK_OVERLAP)
-    nodes = splitter.get_nodes_from_documents(section_nodes)
-    print(f"נוצרו {len(nodes)} קטעים (Chunks)")
-
-    # 3. מודל Embedding - input_type="search_document" כי אלה מסמכים (לשאלה נשתמש ב-search_query)
-    embed_model = CohereEmbedding(
-        api_key=config.COHERE_API_KEY,
-        model_name=config.EMBED_MODEL,
-        input_type="search_document",
-        embed_batch_size=96,   # עד 96 קטעים בכל קריאת API (המקסימום של Cohere) - פחות קריאות מהמכסה
-    )
-
-    # 4. שמירה ב-Chroma. מוחקים אוסף קודם כדי שהרצה חוזרת לא תכפיל קטעים.
+    # מוחקים אוסף קודם כדי שהרצה חוזרת לא תכפיל קטעים
     client = chromadb.PersistentClient(path=config.CHROMA_DIR)
     try:
         client.delete_collection(config.COLLECTION_NAME)
     except Exception:
         pass
     collection = client.create_collection(config.COLLECTION_NAME)
-    vector_store = ChromaVectorStore(chroma_collection=collection)
-    storage_context = StorageContext.from_defaults(vector_store=vector_store)
 
-    # המפתח החינמי מוגבל ל-100,000 טוקנים בדקה, ולכן שולחים בקבוצות עם הפסקה ביניהן.
-    index = VectorStoreIndex([], storage_context=storage_context, embed_model=embed_model)
+    # המפתח החינמי מוגבל ל-100,000 טוקנים בדקה, ולכן שולחים בקבוצות עם הפסקה ביניהן
     batch = config.INGEST_BATCH_NODES
-    for start in range(0, len(nodes), batch):
-        index.insert_nodes(nodes[start:start + batch])
-        done = min(start + batch, len(nodes))
-        print(f"Embedding: {done}/{len(nodes)} קטעים")
-        if done < len(nodes):
+    for start in range(0, len(chunks), batch):
+        group = chunks[start:start + batch]
+        for i in range(0, len(group), 96):   # עד 96 קטעים בכל קריאת API
+            part = group[i:i + 96]
+            response = co.embed(
+                model=config.EMBED_MODEL,
+                input_type="search_document",
+                # source_type לא נכנס לווקטור
+                texts=[with_metadata(c["text"], c["meta"], ("file_name", "header_path")) for c in part],
+                embedding_types=["float"],
+            )
+            collection.add(
+                ids=[str(start + i + n) for n in range(len(part))],
+                documents=[c["text"] for c in part],
+                metadatas=[c["meta"] for c in part],
+                embeddings=response.embeddings.float_,
+            )
+        done = start + len(group)
+        print(f"Embedding: {done}/{len(chunks)} קטעים")
+        if done < len(chunks):
             print(f"   ממתין {config.INGEST_PAUSE_SECONDS} שניות (מגבלת המפתח החינמי)...")
             time.sleep(config.INGEST_PAUSE_SECONDS)
-    print("הווקטורים נשמרו ב-Chroma")
-
-    # 5. אינדקס מילות מפתח (BM25) - החצי השני של החיפוש ההיברידי. לא דורש API.
-    shutil.rmtree(config.BM25_DIR, ignore_errors=True)
-    bm25 = BM25Retriever.from_defaults(nodes=nodes, similarity_top_k=config.TOP_K)
-    bm25.persist(config.BM25_DIR)
-    print("אינדקס BM25 נשמר")
 
     print("✅ ההכנה הסתיימה. אפשר להריץ: streamlit run app.py")
 

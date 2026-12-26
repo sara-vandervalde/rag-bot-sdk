@@ -4,14 +4,9 @@
 שאלה → Embedding (search_query) → חיפוש היברידי (וקטורי + BM25) → Top-4 → פרומפט → LLM → תשובה
 (ללא הרחבת שאלה - לפי ההחלטה)
 """
+import bm25s
 import chromadb
-from llama_index.core import VectorStoreIndex
-from llama_index.core.llms import ChatMessage
-from llama_index.core.retrievers import QueryFusionRetriever
-from llama_index.core.schema import MetadataMode
-from llama_index.embeddings.cohere import CohereEmbedding
-from llama_index.retrievers.bm25 import BM25Retriever
-from llama_index.vector_stores.chroma import ChromaVectorStore
+import cohere
 
 import config
 
@@ -45,62 +40,84 @@ USER_TEMPLATE = """--- קטעים ---
 (תזכורת: ענה רק ממה שכתוב בקטעים. בלי דוגמאות או מידע שאינם בקטעים.)"""
 
 
+def with_metadata(text, meta, keys=("file_name", "header_path", "source_type")):
+    """מצרף לקטע את המטא-דאטה שלו, כטקסט."""
+    header = "\n".join(f"{k}: {meta[k]}" for k in keys)
+    return f"{header}\n\n{text}"
+
+
 class RAGEngine:
     def __init__(self):
-        # אותו מודל Embedding כמו בהכנה - הפעם input_type לשאלה
-        embed_model = CohereEmbedding(
-            api_key=config.COHERE_API_KEY,
-            model_name=config.EMBED_MODEL,
-            input_type="search_query",
-        )
+        self.cohere = cohere.ClientV2(api_key=config.COHERE_API_KEY)
 
         # טעינת Chroma הקיים (לא בונים מחדש - זה תפקיד ingest.py)
         client = chromadb.PersistentClient(path=config.CHROMA_DIR)
-        collection = client.get_collection(config.COLLECTION_NAME)
-        vector_store = ChromaVectorStore(chroma_collection=collection)
-        index = VectorStoreIndex.from_vector_store(vector_store, embed_model=embed_model)
+        self.collection = client.get_collection(config.COLLECTION_NAME)
 
-        # שני סוגי החיפוש
-        vector_retriever = index.as_retriever(similarity_top_k=config.TOP_K)   # משמעות
-        bm25_retriever = BM25Retriever.from_persist_dir(config.BM25_DIR)        # מילות מפתח
+        # אינדקס BM25 נבנה בזיכרון מהקטעים השמורים (מהיר, בלי API)
+        data = self.collection.get(include=["documents", "metadatas"])
+        self.chunks = {
+            i: {"text": t, "meta": m}
+            for i, t, m in zip(data["ids"], data["documents"], data["metadatas"])
+        }
+        self.ids = data["ids"]
+        corpus = [with_metadata(c["text"], c["meta"]) for c in self.chunks.values()]
+        self.bm25 = bm25s.BM25()
+        self.bm25.index(bm25s.tokenize(corpus, show_progress=False), show_progress=False)
 
-        # מודל התשובה - לפי הספק שנבחר ב-config.py.
-        # temperature=0 → פחות "יצירתיות", פחות נטייה להוסיף תוכן מעצמו.
-        if config.LLM_PROVIDER == "cohere":
-            from llama_index.llms.cohere import Cohere
-            self.llm = Cohere(model=config.LLM_MODEL, api_key=config.COHERE_API_KEY, temperature=0)
-        else:
-            from llama_index.llms.groq import Groq
-            self.llm = Groq(model=config.LLM_MODEL, api_key=config.GROQ_API_KEY, temperature=0)
+        if config.LLM_PROVIDER == "groq":
+            from groq import Groq
+            self.groq = Groq(api_key=config.GROQ_API_KEY)
 
-        # חיפוש היברידי: מאחד את שתי הרשימות לדירוג אחד ומחזיר Top-4.
-        # num_queries=1 → בלי הרחבת שאלה (ברירת המחדל הייתה מייצרת שאלות נוספות עם ה-LLM!)
-        self.retriever = QueryFusionRetriever(
-            [vector_retriever, bm25_retriever],
-            similarity_top_k=config.TOP_K,
-            num_queries=1,
-            mode="reciprocal_rerank",
-            use_async=False,
-            llm=self.llm,
+    def _vector_search(self, question):
+        response = self.cohere.embed(
+            model=config.EMBED_MODEL,
+            input_type="search_query",   # שאלה, לא מסמך
+            texts=[question],
+            embedding_types=["float"],
         )
+        result = self.collection.query(
+            query_embeddings=response.embeddings.float_,
+            n_results=min(config.TOP_K, len(self.ids)),
+        )
+        return result["ids"][0]
+
+    def _keyword_search(self, question):
+        tokens = bm25s.tokenize([question], return_ids=False, show_progress=False)
+        if not tokens[0]:
+            return []
+        indexes, scores = self.bm25.retrieve(
+            tokens, k=min(config.TOP_K, len(self.ids)), show_progress=False
+        )
+        # ציון 0 = אין אף מילה משותפת
+        return [self.ids[i] for i, s in zip(indexes[0], scores[0]) if s > 0]
+
+    def retrieve(self, question):
+        """Reciprocal Rank Fusion: קטע שמדורג גבוה בשני החיפושים מקבל ציון גבוה."""
+        scores = {}
+        for ranking in (self._vector_search(question), self._keyword_search(question)):
+            for rank, chunk_id in enumerate(ranking):
+                scores[chunk_id] = scores.get(chunk_id, 0) + 1 / (60 + rank)
+        top = sorted(scores, key=scores.get, reverse=True)[: config.TOP_K]
+        return [{**self.chunks[i], "score": scores[i]} for i in top]
+
+    def _generate(self, messages):
+        if config.LLM_PROVIDER == "groq":
+            response = self.groq.chat.completions.create(
+                model=config.LLM_MODEL, messages=messages, temperature=0
+            )
+            return response.choices[0].message.content
+        response = self.cohere.chat(model=config.LLM_MODEL, messages=messages, temperature=0)
+        return "".join(part.text for part in response.message.content if part.type == "text")
 
     def ask(self, question: str):
-        # שליפה
-        nodes = self.retriever.retrieve(question)
-
-        # בניית פרומפט - כל קטע נשלח עם המטא-דאטה שלו (שם קובץ + כותרת)
-        context = "\n\n---\n\n".join(
-            n.node.get_content(metadata_mode=MetadataMode.LLM) for n in nodes
-        )
-        user_message = USER_TEMPLATE.format(context=context, question=question)
-
-        # יצירת תשובה - קריאה אחת ל-LLM, דרך ממשק ה-Chat (עובד גם ב-Cohere וגם ב-Groq)
-        response = self.llm.chat(
+        chunks = self.retrieve(question)
+        context = "\n\n---\n\n".join(with_metadata(c["text"], c["meta"]) for c in chunks)
+        answer = self._generate(
             [
-                ChatMessage(role="system", content=SYSTEM_PROMPT),
-                ChatMessage(role="user", content=user_message),
+                {"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": USER_TEMPLATE.format(context=context, question=question)},
             ]
         )
-
         # מחזירים גם את הקטעים - כדי לאבחן: "האם הקטע הנכון נמצא?"
-        return response.message.content, nodes
+        return answer, chunks
